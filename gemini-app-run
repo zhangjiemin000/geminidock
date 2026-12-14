@@ -116,6 +116,8 @@ STOP_HELPER_TIMEOUT_SEC = 6
 EXTEND_ACTIVE_WINDOW_SEC = 600.0
 # 依据: 2026-12-11 任务书定每件跑完后对话留给原主人 2 小时(7200 秒)，期间仅 followup 可用，到期回池复用
 RESERVE_SECONDS = 2 * 60 * 60
+# 默认不自动按轮数轮换绑定会话；可通过 GEMINI_APP_RUN_SESSION_MAX_TURNS 覆盖
+DEFAULT_SESSION_MAX_TURNS = 0
 # 依据: 2026-12-11 任务书定侧栏标题总长不超过 28 字，避免被侧栏截断
 MAX_CONV_TITLE_CHARS = 28
 # 依据: 侧栏改名仅做菜单定位与输入确认，10 秒超时足够且失败不拖慢派发
@@ -1430,6 +1432,138 @@ def get_reserve_sec() -> float:
     return float(RESERVE_SECONDS)
 
 
+def get_session_max_turns() -> int:
+    raw = os.environ.get("GEMINI_APP_RUN_SESSION_MAX_TURNS", "").strip()
+    if raw:
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            pass
+    return DEFAULT_SESSION_MAX_TURNS
+
+
+def get_session_bindings_file() -> Path:
+    """解析宿主会话绑定表路径：
+    1. 显式 GEMINI_APP_RUN_SESSION_BINDINGS_FILE；
+    2. 显式 GEMINI_APP_RUN_STATE_DIR 时落在 STATE_DIR 下，确保测试与隔离环境不污染全局绑定；
+    3. 默认落在 ~/.local/share/geminidock/session_bindings.json，跨 Mac 重启持久保留。
+    """
+    override = os.environ.get("GEMINI_APP_RUN_SESSION_BINDINGS_FILE", "").strip()
+    if override:
+        return Path(override).expanduser()
+    if os.environ.get("GEMINI_APP_RUN_STATE_DIR", "").strip():
+        return STATE_DIR / "session_bindings.json"
+    base_raw = (
+        os.environ.get("GEMINIDOCK_DIR", "").strip()
+        or os.environ.get("GEMINI_APP_KIT_DIR", "").strip()
+    )
+    base = Path(base_raw).expanduser() if base_raw else (Path.home() / ".local" / "share" / "geminidock")
+    return base / "session_bindings.json"
+
+
+def load_session_bindings() -> dict:
+    path = get_session_bindings_file()
+    if not path.exists():
+        return {"sessions": {}}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("sessions"), dict):
+            return data
+        eprint(f"[gemini-app-run] 警告：会话绑定文件结构异常，已按空表恢复：{path}")
+    except (OSError, json.JSONDecodeError) as exc:
+        eprint(f"[gemini-app-run] 警告：读取会话绑定文件失败（{exc}），已按空表恢复：{path}")
+    return {"sessions": {}}
+
+
+def save_session_bindings(data: dict) -> None:
+    path = get_session_bindings_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def bound_conv_ids_in_bindings(bindings: dict, exclude_session: str = "") -> set[str]:
+    sessions = bindings.get("sessions")
+    if not isinstance(sessions, dict):
+        return set()
+    out: set[str] = set()
+    for sid, entry in sessions.items():
+        if exclude_session and sid == exclude_session:
+            continue
+        if isinstance(entry, dict):
+            cid = str(entry.get("conv_id") or "").strip()
+            if cid:
+                out.add(cid)
+    return out
+
+
+def clear_stale_bindings_for_conv_locked(conv_id: str, keep_session: str = "") -> bool:
+    """当某个 conv_id 被其他会话或无会话派发接管时，清除指向该 conv_id 的旧会话绑定，防止跨会话撞车。"""
+    cid = (conv_id or "").strip()
+    if not cid:
+        return False
+    bindings = load_session_bindings()
+    sessions = bindings.setdefault("sessions", {})
+    removed = False
+    for sid in list(sessions.keys()):
+        if keep_session and sid == keep_session:
+            continue
+        entry = sessions.get(sid)
+        if isinstance(entry, dict) and str(entry.get("conv_id") or "").strip() == cid:
+            del sessions[sid]
+            removed = True
+    if removed:
+        save_session_bindings(bindings)
+    return removed
+
+
+def update_session_binding_locked(
+    session_id: str,
+    conv_id: str,
+    mount_dir: str,
+    *,
+    increment_turns: bool = False,
+    reset_turns: bool = False,
+) -> None:
+    sid = (session_id or "").strip()
+    cid = (conv_id or "").strip()
+    if not sid or not cid:
+        return
+    bindings = load_session_bindings()
+    sessions = bindings.setdefault("sessions", {})
+    for other_sid in list(sessions.keys()):
+        if other_sid == sid:
+            continue
+        other_entry = sessions.get(other_sid)
+        if isinstance(other_entry, dict) and str(other_entry.get("conv_id") or "").strip() == cid:
+            del sessions[other_sid]
+    now = time.time()
+    now_iso = datetime.datetime.now().isoformat(timespec="seconds")
+    prev = sessions.get(sid) if isinstance(sessions.get(sid), dict) else {}
+    same_conv = str(prev.get("conv_id") or "").strip() == cid
+    prev_turns = int(prev.get("turns") or 0) if same_conv else 0
+    if reset_turns:
+        turns = 1
+        created_at = now_iso
+    elif increment_turns:
+        turns = prev_turns + 1
+        created_at = str(prev.get("created_at") or now_iso) if same_conv else now_iso
+    else:
+        turns = max(1, prev_turns)
+        created_at = str(prev.get("created_at") or now_iso) if same_conv else now_iso
+    mount_canon = os.path.realpath(mount_dir) if mount_dir else ""
+    sessions[sid] = {
+        "conv_id": cid,
+        "mount_dir": mount_canon,
+        "turns": turns,
+        "created_at": created_at,
+        "updated_at": now_iso,
+        "updated_ts": now,
+    }
+    save_session_bindings(bindings)
+
+
 def format_conv_title(line: str, brief_short: str, app_tag: str) -> str:
     """构造侧栏标题「<线名>·<件名短>·#<4位编号>」，总长严格不超过 MAX_CONV_TITLE_CHARS(28)。"""
     clean_line = " ".join(str(line or "").split()).strip() or "默认"
@@ -1555,13 +1689,18 @@ def _latest_task_unfinished_conv_ids() -> set[str]:
     }
 
 
-def pool_candidates_for_mount(pool: dict, mount_dir: str) -> tuple[list[str], list[str]]:
+def pool_candidates_for_mount(
+    pool: dict,
+    mount_dir: str,
+    bound_convs: set[str] | None = None,
+) -> tuple[list[str], list[str]]:
     """返回 (preferred_idle_conv_ids, excluded_conv_ids)。
-    - preferred: 属于 mount_dir、空闲、未在原主人保留期内且上一件已写 DONE 的会话，按历史轮数升序、最近使用时间升序排列。
+    - preferred: 属于 mount_dir、空闲、未在原主人保留期内且上一件已写 DONE 的会话，优先挑未绑定宿主会话的槽位，其次按历史轮数升序、最近使用时间升序排列。
     - excluded: 正被活跃进程占用、仍在原主人保留期内(reserved_until > now)、上一件未写 DONE/处于 needs_attention、或登记为其他 mount_dir 的会话。
     """
     mount_canon = os.path.realpath(mount_dir) if mount_dir else ""
     unfinished_convs = _latest_task_unfinished_conv_ids()
+    bound_set = bound_conv_ids_in_bindings(load_session_bindings()) if bound_convs is None else bound_convs
     now = time.time()
     preferred = []
     excluded = []
@@ -1588,11 +1727,12 @@ def pool_candidates_for_mount(pool: dict, mount_dir: str) -> tuple[list[str], li
             excluded.append(cid)
             continue
         if mount_canon and emount == mount_canon:
-            preferred.append((int(entry.get("turns") or 0), float(entry.get("last_used_ts") or 0.0), cid))
+            bound_rank = 1 if cid in bound_set else 0
+            preferred.append((bound_rank, int(entry.get("turns") or 0), float(entry.get("last_used_ts") or 0.0), cid))
         elif emount and mount_canon and emount != mount_canon:
             excluded.append(cid)
-    preferred.sort(key=lambda x: (x[0], x[1], x[2]))
-    return [x[2] for x in preferred], sorted(set(excluded))
+    preferred.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
+    return [x[3] for x in preferred], sorted(set(excluded))
 
 
 def filter_preferred_convs_live(
@@ -2108,6 +2248,28 @@ def cmd_pool_status(_args) -> int:
     return 0
 
 
+def cmd_sessions(args) -> int:
+    """列出当前宿主会话与 Gemini App 会话的 1:1 绑定表。"""
+    bindings = load_session_bindings()
+    if getattr(args, "json", False):
+        print(json.dumps(bindings, ensure_ascii=False, indent=2))
+        return 0
+    sessions = bindings.get("sessions") or {}
+    if not sessions:
+        print(f"当前没有已保存的会话绑定（文件：{get_session_bindings_file()}）。")
+        return 0
+    print(f"宿主会话绑定表（共 {len(sessions)} 条，文件：{get_session_bindings_file()}）：")
+    for sid, entry in sorted(sessions.items(), key=lambda kv: float((kv[1] or {}).get("updated_ts") or 0.0), reverse=True):
+        if not isinstance(entry, dict):
+            continue
+        print(
+            f"  - {sid} -> {entry.get('conv_id', '')} "
+            f"| 挂载={entry.get('mount_dir', '')} | 轮数={entry.get('turns', 0)} "
+            f"| 更新={entry.get('updated_at', '')}"
+        )
+    return 0
+
+
 def cmd_pool_free(args) -> int:
     """检查目标目录所在挂载父目录在 conv_pool.json 中是否有空闲（idle）可复用对话。
     全程只读 plist + conv_pool.json，不碰 Gemini UI、不抢前台、毫秒级返回：有空闲退 0，否则退 1。
@@ -2336,7 +2498,11 @@ def cmd_run(args) -> int:
         return 2
 
     target_conv_id = (getattr(args, "conv_id", None) or "").strip()
-    prompt = build_followup_prompt(project_dir, mount_dir, task_id) if target_conv_id else build_prompt(project_dir, mount_dir, task_id)
+    session_id = (getattr(args, "session", None) or "").strip()
+    new_session = bool(getattr(args, "new_session", False))
+    fresh_prompt = build_prompt(project_dir, mount_dir, task_id)
+    followup_prompt = build_followup_prompt(project_dir, mount_dir, task_id)
+    prompt = followup_prompt if target_conv_id else fresh_prompt
     requested_model_tier = detect_brief_model_tier(brief_dst)
     model_probe = probe_model_tier() if (requested_model_tier == "strongest" or os.environ.get("GEMINI_APP_PROBE_MODEL") == "1") else {"model_readable": False, "model_tier": "", "message": "default_tier_no_probe"}
     if requested_model_tier == "strongest" and not model_probe.get("model_readable"):
@@ -2358,6 +2524,7 @@ def cmd_run(args) -> int:
         "line": line_name,
         "app_tag": app_tag,
         "conv_title": conv_title,
+        "session_id": session_id,
         "task_id": task_id,
         "pid": os.getpid(),
         "status": "queued",
@@ -2510,6 +2677,8 @@ def cmd_run(args) -> int:
                             if eff_tag:
                                 convs[target_conv_id]["app_tag"] = eff_tag
                             save_pool(pool)
+                            if session_id:
+                                update_session_binding_locked(session_id, target_conv_id, actual_mount_now, increment_turns=True)
                             leased_conv_id = target_conv_id
                             if conv_title:
                                 rename_ok, rename_err = rename_conversation_best_effort(target_conv_id, conv_title)
@@ -2528,7 +2697,173 @@ def cmd_run(args) -> int:
                                 err_f = f"{c_resp.get('error') or c_resp.get('message') or '同一对话追问失败'}，请改用新派"
                             resp = {"ok": False, "code": code, "error": err_f, "conv_id": target_conv_id}
     else:
-        while True:
+        need_fresh_dispatch = True
+        if session_id and new_session:
+            prev_bindings = load_session_bindings()
+            prev_entry = (prev_bindings.get("sessions") or {}).get(session_id)
+            prev_cid = str(prev_entry.get("conv_id") or "").strip() if isinstance(prev_entry, dict) else ""
+            if prev_cid:
+                local_excluded_convs.add(prev_cid)
+        if session_id and not new_session:
+            target_mount_canon = os.path.realpath(mount_dir or str(project_dir))
+            session_max_turns = get_session_max_turns()
+            while True:
+                if time.time() >= dispatch_deadline_ts:
+                    code = 13
+                    resp = {"ok": False, "code": 13, "error": f"等待会话 {session_id} 绑定对话空闲超时（超过 {fmt_duration(dispatch_timeout_sec)}）"}
+                    need_fresh_dispatch = False
+                    break
+                session_wait_busy = False
+                waited_cid = ""
+                with fair_lock("session-dispatch", LOCK_PRIORITY_LOW, deadline_ts=dispatch_deadline_ts) as locked:
+                    if not locked:
+                        code = 13
+                        resp = {"ok": False, "code": 13, "error": f"等待派发锁超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
+                        need_fresh_dispatch = False
+                        break
+                    if dispatch_enter_ts is None:
+                        dispatch_enter_ts = time.time()
+                    pool = load_pool()
+                    if reap_dead_pool_leases(pool):
+                        save_pool(pool)
+                    restarted_app, _restart_info = maybe_auto_restart_gemini_app_locked(pool, trigger="dispatch")
+                    if restarted_app:
+                        pool = load_pool()
+                        if reap_dead_pool_leases(pool):
+                            save_pool(pool)
+                    bindings = load_session_bindings()
+                    b_entry = (bindings.get("sessions") or {}).get(session_id)
+                    bound_cid = str(b_entry.get("conv_id") or "").strip() if isinstance(b_entry, dict) else ""
+                    if not bound_cid:
+                        need_fresh_dispatch = True
+                        break
+                    bound_mount = os.path.realpath(str(b_entry.get("mount_dir") or "")) if b_entry.get("mount_dir") else ""
+                    if bound_mount and bound_mount != target_mount_canon:
+                        eprint(
+                            f"[gemini-app-run] 会话 {session_id} 挂载目录变更（{bound_mount} -> {target_mount_canon}），自动重绑新会话。"
+                        )
+                        need_fresh_dispatch = True
+                        break
+                    bound_turns = int(b_entry.get("turns") or 0)
+                    if session_max_turns > 0 and bound_turns >= session_max_turns:
+                        eprint(
+                            f"[gemini-app-run] 会话 {session_id} 绑定对话 {bound_cid} 已达轮数上限（{bound_turns}/{session_max_turns}），自动轮换新会话。"
+                        )
+                        local_excluded_convs.add(bound_cid)
+                        need_fresh_dispatch = True
+                        break
+                    pool_entry = (pool.get("conversations") or {}).get(bound_cid)
+                    if isinstance(pool_entry, dict):
+                        bpid = int(pool_entry.get("busy_pid") or 0)
+                        if pool_entry.get("status") == "busy" and bpid and pid_alive(bpid):
+                            session_wait_busy = True
+                            waited_cid = bound_cid
+                    if not session_wait_busy:
+                        rem_chk = dispatch_deadline_ts - time.time()
+                        if rem_chk <= 0:
+                            code = 13
+                            resp = {"ok": False, "code": 13, "error": f"等待会话 {session_id} 绑定对话 {bound_cid} 空闲超时（超过 {fmt_duration(dispatch_timeout_sec)}）"}
+                            need_fresh_dispatch = False
+                            break
+                        chk_timeout = min(get_helper_conv_status_timeout_sec(), max(MIN_HELPER_CALL_TIMEOUT_SEC, rem_chk))
+                        chk_code, chk_data = run_helper_json(["conv-status", "--conv-id", bound_cid], timeout_sec=chk_timeout)
+                        if chk_data.get("timeout"):
+                            session_wait_busy = True
+                            waited_cid = bound_cid
+                        elif chk_code == 0 and chk_data.get("ok") and chk_data.get("conv_found"):
+                            if chk_data.get("in_progress"):
+                                session_wait_busy = True
+                                waited_cid = bound_cid
+                            elif chk_data.get("needs_attention"):
+                                eprint(
+                                    f"[gemini-app-run] 会话 {session_id} 绑定对话 {bound_cid} 处于「需要注意」(等人确认)，自动重绑新会话。"
+                                )
+                                local_excluded_convs.add(bound_cid)
+                                if isinstance(pool_entry, dict):
+                                    pool_entry["last_done"] = False
+                                    pool_entry["last_outcome"] = "needs_attention"
+                                    save_pool(pool)
+                                need_fresh_dispatch = True
+                                break
+                            else:
+                                rem_dispatch = dispatch_deadline_ts - time.time()
+                                if rem_dispatch <= 0:
+                                    code = 13
+                                    resp = {"ok": False, "code": 13, "error": f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
+                                    need_fresh_dispatch = False
+                                    break
+                                target_mount = mount_dir or str(project_dir)
+                                c_code, c_resp = run_helper_json([
+                                    "continue-conv",
+                                    "--conv-id", bound_cid,
+                                    "--mount-dir", target_mount,
+                                    "--prompt", followup_prompt,
+                                ], timeout_sec=min(get_helper_call_timeout_sec(), rem_dispatch))
+                                if c_code == 0 and c_resp.get("ok") and c_resp.get("continued"):
+                                    code = 0
+                                    resp = dict(c_resp)
+                                    resp["dispatch_mode"] = "session_followup"
+                                    resp["conv_id"] = bound_cid
+                                    resp.setdefault("mount_dir", target_mount)
+                                    actual_mount_now = os.path.realpath(resp.get("mount_dir") or target_mount)
+                                    prompt = followup_prompt
+                                    state["prompt"] = followup_prompt
+                                    convs = pool.setdefault("conversations", {})
+                                    prev_entry = convs.get(bound_cid) or {}
+                                    prev_turns = int(prev_entry.get("turns") or 0)
+                                    convs[bound_cid] = {
+                                        "mount_dir": actual_mount_now,
+                                        "status": "busy",
+                                        "busy_pid": my_pid,
+                                        "task_id": task_id,
+                                        "turns": prev_turns + 1,
+                                        "last_used_ts": time.time(),
+                                        "last_done": False,
+                                        "last_outcome": "running",
+                                    }
+                                    eff_title = conv_title or str(prev_entry.get("conv_title") or "")
+                                    eff_tag = app_tag or str(prev_entry.get("app_tag") or "")
+                                    if eff_title:
+                                        convs[bound_cid]["conv_title"] = eff_title
+                                    if eff_tag:
+                                        convs[bound_cid]["app_tag"] = eff_tag
+                                    save_pool(pool)
+                                    update_session_binding_locked(session_id, bound_cid, actual_mount_now, increment_turns=True)
+                                    leased_conv_id = bound_cid
+                                    if conv_title:
+                                        rename_ok, rename_err = rename_conversation_best_effort(bound_cid, conv_title)
+                                    need_fresh_dispatch = False
+                                    break
+                                elif c_resp.get("in_progress") or c_resp.get("timeout"):
+                                    session_wait_busy = True
+                                    waited_cid = bound_cid
+                                else:
+                                    err_detail = c_resp.get("error") or c_resp.get("message") or f"exit {c_code}"
+                                    eprint(
+                                        f"[gemini-app-run] 会话 {session_id} 复用绑定对话 {bound_cid} 失败（{err_detail}），自动重绑新会话。"
+                                    )
+                                    local_excluded_convs.add(bound_cid)
+                                    need_fresh_dispatch = True
+                                    break
+                        else:
+                            eprint(
+                                f"[gemini-app-run] 会话 {session_id} 绑定对话 {bound_cid} 未找到或不可用，自动重绑新会话。"
+                            )
+                            local_excluded_convs.add(bound_cid)
+                            need_fresh_dispatch = True
+                            break
+
+                if session_wait_busy:
+                    if time.time() >= dispatch_deadline_ts:
+                        code = 13
+                        resp = {"ok": False, "code": 13, "error": f"等待会话 {session_id} 绑定对话 {waited_cid} 空闲超时（超过 {fmt_duration(dispatch_timeout_sec)}）"}
+                        need_fresh_dispatch = False
+                        break
+                    time.sleep(min(poll_sec, 2.0))
+                    continue
+                break
+
+        while need_fresh_dispatch:
             if time.time() >= dispatch_deadline_ts:
                 code = 13
                 resp = {"ok": False, "code": 13, "error": f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
@@ -2665,6 +3000,10 @@ def cmd_run(args) -> int:
                             if app_tag:
                                 convs[cid]["app_tag"] = app_tag
                             save_pool(pool)
+                            if session_id:
+                                update_session_binding_locked(session_id, cid, actual_mount_now, reset_turns=True)
+                            else:
+                                clear_stale_bindings_for_conv_locked(cid)
                             leased_conv_id = cid
                             if conv_title:
                                 rename_ok, rename_err = rename_conversation_best_effort(cid, conv_title)
@@ -3161,6 +3500,12 @@ def cmd_run(args) -> int:
                                             leased_conv_id = new_cid
                                             active_conv_id = new_cid or r_resp.get("conv_id") or ""
                                             actual_mount = r_resp.get("mount_dir") or actual_mount
+                                            if session_id and active_conv_id:
+                                                with fair_lock("session-rebind", LOCK_PRIORITY_HIGH):
+                                                    update_session_binding_locked(session_id, active_conv_id, actual_mount, reset_turns=True)
+                                            elif active_conv_id:
+                                                with fair_lock("session-clear", LOCK_PRIORITY_HIGH):
+                                                    clear_stale_bindings_for_conv_locked(active_conv_id)
                                             continue_send_fail_count = 0
                                             continue_count = 0
                                             no_progress_continue_count = 0
@@ -3277,13 +3622,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "command",
         nargs="?",
-        choices=["status", "check", "dump", "resolve-mount", "connect-folder", "setup-roots", "prepare-pool", "pool-status", "pool-free", "dismiss-backup-prompt", "conv-health", "conv-activity", "rename-conv", "read-model"],
-        help="子命令：status / check / dump / resolve-mount / connect-folder / setup-roots / prepare-pool / pool-status / pool-free / dismiss-backup-prompt / conv-health / rename-conv / read-model",
+        choices=["status", "check", "dump", "resolve-mount", "connect-folder", "setup-roots", "prepare-pool", "pool-status", "pool-free", "sessions", "dismiss-backup-prompt", "conv-health", "conv-activity", "rename-conv", "read-model"],
+        help="子命令：status / check / dump / resolve-mount / connect-folder / setup-roots / prepare-pool / pool-status / pool-free / sessions / dismiss-backup-prompt / conv-health / rename-conv / read-model",
     )
     p.add_argument("roots", nargs="*", help="配合 setup-roots 使用，自定义要预连的父目录列表")
     p.add_argument("--dir", help="项目文件夹路径（或 connect-folder / resolve-mount / prepare-pool / pool-free 的目标目录）")
     p.add_argument("--brief", help="任务书文件路径（将拷贝到 <项目文件夹>/.gemini-task/<时间戳>/brief.md）")
     p.add_argument("--conv-id", help="指定复用或检查的会话 ID（followup 追问或 conv-health / rename-conv 使用）")
+    p.add_argument("--session", help="宿主会话 ID（如 Antigravity Conversation ID）；同一 ID 自动 1:1 绑定并复用同一 Gemini App 对话")
+    p.add_argument("--new-session", action="store_true", help="配合 --session 使用，强制忽略旧绑定并开启新会话覆盖绑定")
     p.add_argument("--conv-title", help="派发后把侧栏会话改成的标题（≤28 字）")
     p.add_argument("--title", help="配合 rename-conv 子命令使用的目标标题")
     p.add_argument("--app-tag", help="运行目录对应的 4 位短编号（写进任务状态与池记录）")
@@ -3322,6 +3669,8 @@ def main() -> int:
         return cmd_pool_status(args)
     if args.command == "pool-free":
         return cmd_pool_free(args)
+    if args.command == "sessions":
+        return cmd_sessions(args)
     if args.command == "dismiss-backup-prompt":
         return cmd_dismiss_backup_prompt(args)
     if args.command == "conv-health":

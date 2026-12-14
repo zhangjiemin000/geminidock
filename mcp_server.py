@@ -43,12 +43,21 @@ PROTOCOL_VERSION = "2024-11-05"
 TOOLS = [
     {
         "name": "dispatch",
-        "description": "向本机 Gemini App 任务模式派发一件新任务并等待 result.md 完成。",
+        "description": "向本机 Gemini App 任务模式派发任务并等待 result.md 完成。传入 session_id（如当前宿主对话的 Conversation ID）时，同一 session_id 自动 1:1 绑定并复用同一个 Gemini App 对话（沿用上下文）；原对话正忙时自动排队等待，失效或挂载目录变更时自动重绑。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "dir": {"type": "string", "description": "目标项目文件夹绝对路径"},
                 "brief_text": {"type": "string", "description": "任务书正文内容"},
+                "session_id": {
+                    "type": "string",
+                    "description": "可选（推荐）：宿主会话 ID（如 Antigravity 的 Conversation ID），用于让同一宿主对话持续复用同一个 Gemini App 会话",
+                },
+                "reset_session": {
+                    "type": "boolean",
+                    "description": "可选：配合 session_id 使用，设为 true 时忽略旧绑定并开启全新 Gemini App 会话",
+                    "default": False,
+                },
                 "timeout": {"type": "number", "description": "超时时间（分钟），默认 15", "default": 15},
             },
             "required": ["dir", "brief_text"],
@@ -95,7 +104,14 @@ def _find_conv_id_for_result(result_path: str) -> str:
     return ""
 
 
-def _run_dispatch(project_dir: str, brief_text: str, timeout: float, conv_id: str = "") -> dict:
+def _run_dispatch(
+    project_dir: str,
+    brief_text: str,
+    timeout: float,
+    conv_id: str = "",
+    session_id: str = "",
+    reset_session: bool = False,
+) -> dict:
     with tempfile.NamedTemporaryFile("w", suffix=".md", prefix="mcp-brief-", delete=False, encoding="utf-8") as tf:
         tf.write(brief_text)
         brief_path = tf.name
@@ -103,6 +119,10 @@ def _run_dispatch(project_dir: str, brief_text: str, timeout: float, conv_id: st
         cmd = [str(CLI_BIN), "--dir", project_dir, "--brief", brief_path, "--timeout", str(timeout)]
         if conv_id:
             cmd.extend(["--conv-id", conv_id])
+        if session_id:
+            cmd.extend(["--session", session_id])
+            if reset_session:
+                cmd.append("--new-session")
         proc = subprocess.run(cmd, capture_output=True, text=True, env=_subprocess_env())
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
@@ -117,6 +137,8 @@ def _run_dispatch(project_dir: str, brief_text: str, timeout: float, conv_id: st
             "conv_id": found_cid,
             "result": result_text,
         }
+        if session_id:
+            payload["session_id"] = session_id
         return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}]}
     finally:
         try:
@@ -163,7 +185,13 @@ def handle_request(req: dict) -> dict | None:
         name = params.get("name")
         args = params.get("arguments") or {}
         if name == "dispatch":
-            res = _run_dispatch(args["dir"], args["brief_text"], float(args.get("timeout", 15)))
+            res = _run_dispatch(
+                args["dir"],
+                args["brief_text"],
+                float(args.get("timeout", 15)),
+                session_id=str(args.get("session_id") or "").strip(),
+                reset_session=bool(args.get("reset_session", False)),
+            )
         elif name == "followup":
             res = _run_dispatch(args["dir"], args["text"], float(args.get("timeout", 15)), conv_id=args["conv_id"])
         elif name == "status":

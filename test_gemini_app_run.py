@@ -3425,6 +3425,331 @@ function run(argv) {
         self.assertFalse(st.get("model_readable"), st)
         self.assertEqual(st.get("model_tier"), "", st)
 
+    def test_session_binding_reuses_same_conv_across_turns(self):
+        """同一 --session 首轮派发建绑定，次轮（即使在 2 小时保留期内）自动走 continue-conv 复用同一会话并递增 turns。"""
+        sid = "agy-conv-reuse-001"
+        cid = "sidebar.conversation.c_sess001"
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_CONV_ID": cid,
+                "FAKE_CONV_STATUS_SEQ": json.dumps(["idle"]),
+                "FAKE_CONTINUE_DONE_ON_CALL": "1",
+                "FAKE_CONTINUE_RESULT_DIR": str(self.child_a),
+            },
+        )
+        p1 = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--session", sid, "--timeout", "1", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p1.returncode, 0, (p1.stdout, p1.stderr))
+        bindings_file = self.state_dir / "session_bindings.json"
+        self.assertTrue(bindings_file.is_file(), "首轮应写出 session_bindings.json")
+        b1 = json.loads(bindings_file.read_text(encoding="utf-8"))
+        self.assertEqual(b1["sessions"][sid]["conv_id"], cid)
+        self.assertEqual(b1["sessions"][sid]["turns"], 1)
+
+        p2 = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--session", sid, "--timeout", "1", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p2.returncode, 0, (p2.stdout, p2.stderr))
+        logs = self._read_logs()
+        self.assertEqual(len([r for r in logs if r["cmd"] == "dispatch"]), 1, logs)
+        cont_calls = [r for r in logs if r["cmd"] == "continue-conv"]
+        self.assertEqual(len(cont_calls), 1, logs)
+        self.assertEqual(cont_calls[0]["conv_id"], cid)
+        self.assertIn("【追问】", cont_calls[0]["prompt"])
+        b2 = json.loads(bindings_file.read_text(encoding="utf-8"))
+        self.assertEqual(b2["sessions"][sid]["conv_id"], cid)
+        self.assertEqual(b2["sessions"][sid]["turns"], 2)
+
+        ps = subprocess.run([str(CLI_BIN), "sessions", "--json"], env=env, capture_output=True, text=True)
+        self.assertEqual(ps.returncode, 0, (ps.stdout, ps.stderr))
+        sdata = json.loads(ps.stdout)
+        self.assertEqual(sdata["sessions"][sid]["conv_id"], cid)
+        self.assertEqual(sdata["sessions"][sid]["turns"], 2)
+
+    def test_session_binding_waits_when_bound_conv_busy(self):
+        """绑定会话正忙时排队等待其空闲后再发入同一会话，绝不新开对话；超派发时限则返回退出码 13。"""
+        sid = "agy-conv-busy-001"
+        cid = "sidebar.conversation.c_busy001"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        bindings_file = self.state_dir / "session_bindings.json"
+        bindings_file.write_text(json.dumps({
+            "sessions": {
+                sid: {
+                    "conv_id": cid,
+                    "mount_dir": os.path.realpath(str(self.parent_a)),
+                    "turns": 1,
+                    "created_at": "2026-12-14T16:00:00",
+                    "updated_at": "2026-12-14T16:00:00",
+                    "updated_ts": time.time(),
+                }
+            }
+        }, ensure_ascii=False), encoding="utf-8")
+
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_CONV_STATUS_SEQ": json.dumps(["busy", "busy", "idle"]),
+                "FAKE_CONTINUE_DONE_ON_CALL": "1",
+                "FAKE_CONTINUE_RESULT_DIR": str(self.child_a),
+            },
+        )
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--session", sid, "--timeout", "1", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        logs = self._read_logs()
+        self.assertEqual(len([r for r in logs if r["cmd"] == "dispatch"]), 0, logs)
+        self.assertGreaterEqual(len([r for r in logs if r["cmd"] == "conv-status"]), 3, logs)
+        cont_calls = [r for r in logs if r["cmd"] == "continue-conv"]
+        self.assertEqual(len(cont_calls), 1, logs)
+        self.assertEqual(cont_calls[0]["conv_id"], cid)
+
+        # 持续 busy 超时返回 13，不新开会话
+        env_to = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_CONV_STATUS_SEQ": json.dumps(["busy"]),
+                "GEMINI_APP_RUN_DISPATCH_TIMEOUT_SEC": "0.6",
+            },
+        )
+        p_to = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--session", sid, "--timeout", "1", "--poll", "0.2"],
+            env=env_to, capture_output=True, text=True,
+        )
+        self.assertEqual(p_to.returncode, 13, (p_to.stdout, p_to.stderr))
+        logs_after = self._read_logs()
+        self.assertEqual(len([r for r in logs_after if r["cmd"] == "dispatch"]), 0, logs_after)
+
+    def test_session_binding_auto_rebinds_on_unhealthy_or_missing(self):
+        """绑定会话 not_found 或 needs_attention 时自动降级新派并覆盖绑定表（turns 重置为 1）。"""
+        for idx, bad_state in enumerate(("not_found", "needs_attention"), start=1):
+            sid = f"agy-conv-dead-{idx}"
+            dead_cid = f"sidebar.conversation.c_dead00{idx}"
+            fresh_cid = f"sidebar.conversation.c_fresh00{idx}"
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+            bindings_file = self.state_dir / "session_bindings.json"
+            bindings_file.write_text(json.dumps({
+                "sessions": {
+                    sid: {
+                        "conv_id": dead_cid,
+                        "mount_dir": os.path.realpath(str(self.parent_a)),
+                        "turns": 4,
+                        "created_at": "2026-12-14T16:00:00",
+                        "updated_at": "2026-12-14T16:00:00",
+                        "updated_ts": time.time(),
+                    }
+                }
+            }, ensure_ascii=False), encoding="utf-8")
+            env = self._base_env(
+                connected=[self.parent_a],
+                extra={
+                    "FAKE_CONV_ID": fresh_cid,
+                    "FAKE_CONV_STATUS_SEQ": json.dumps([bad_state]),
+                },
+            )
+            p = subprocess.run(
+                [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--session", sid, "--timeout", "1", "--poll", "0.2"],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(p.returncode, 0, (bad_state, p.stdout, p.stderr))
+            b = json.loads(bindings_file.read_text(encoding="utf-8"))
+            self.assertEqual(b["sessions"][sid]["conv_id"], fresh_cid, b)
+            self.assertEqual(b["sessions"][sid]["turns"], 1, b)
+            disp_logs = [r for r in self._read_logs() if r["cmd"] == "dispatch"]
+            self.assertIn(dead_cid, disp_logs[-1]["excluded_convs"])
+
+    def test_session_binding_rebinds_on_mount_change_new_session_and_max_turns(self):
+        """挂载目录变更、显式 --new-session、以及达到 GEMINI_APP_RUN_SESSION_MAX_TURNS 上限时均自动重绑新会话。"""
+        sid = "agy-conv-rotate-001"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        bindings_file = self.state_dir / "session_bindings.json"
+        bindings_file.write_text(json.dumps({
+            "sessions": {
+                sid: {
+                    "conv_id": "sidebar.conversation.c_old_a",
+                    "mount_dir": os.path.realpath(str(self.parent_a)),
+                    "turns": 2,
+                    "created_at": "2026-12-14T16:00:00",
+                    "updated_at": "2026-12-14T16:00:00",
+                    "updated_ts": time.time(),
+                }
+            }
+        }, ensure_ascii=False), encoding="utf-8")
+
+        # 1) 挂载目录变更 parent_a -> parent_b
+        parent_b = self.root / "parent_work_b"
+        child_b = parent_b / "child_b"
+        child_b.mkdir(parents=True, exist_ok=True)
+        env_b = self._base_env(connected=[self.parent_a, parent_b], extra={"FAKE_CONV_ID": "sidebar.conversation.c_new_b"})
+        p_b = subprocess.run(
+            [str(CLI_BIN), "--dir", str(child_b), "--brief", str(self.brief), "--session", sid, "--timeout", "1", "--poll", "0.2"],
+            env=env_b, capture_output=True, text=True,
+        )
+        self.assertEqual(p_b.returncode, 0, (p_b.stdout, p_b.stderr))
+        b = json.loads(bindings_file.read_text(encoding="utf-8"))
+        self.assertEqual(b["sessions"][sid]["conv_id"], "sidebar.conversation.c_new_b")
+        self.assertEqual(b["sessions"][sid]["mount_dir"], os.path.realpath(str(parent_b)))
+        self.assertEqual(b["sessions"][sid]["turns"], 1)
+
+        # 2) 同目录显式 --new-session 强制换新会话
+        env_reset = self._base_env(connected=[parent_b], extra={"FAKE_CONV_ID": "sidebar.conversation.c_new_b2"})
+        p_r = subprocess.run(
+            [str(CLI_BIN), "--dir", str(child_b), "--brief", str(self.brief), "--session", sid, "--new-session", "--timeout", "1", "--poll", "0.2"],
+            env=env_reset, capture_output=True, text=True,
+        )
+        self.assertEqual(p_r.returncode, 0, (p_r.stdout, p_r.stderr))
+        b = json.loads(bindings_file.read_text(encoding="utf-8"))
+        self.assertEqual(b["sessions"][sid]["conv_id"], "sidebar.conversation.c_new_b2")
+        self.assertEqual(b["sessions"][sid]["turns"], 1)
+
+        # 3) 达到 GEMINI_APP_RUN_SESSION_MAX_TURNS=1 时自动轮换
+        env_max = self._base_env(
+            connected=[parent_b],
+            extra={
+                "FAKE_CONV_ID": "sidebar.conversation.c_rot_b3",
+                "GEMINI_APP_RUN_SESSION_MAX_TURNS": "1",
+            },
+        )
+        p_m = subprocess.run(
+            [str(CLI_BIN), "--dir", str(child_b), "--brief", str(self.brief), "--session", sid, "--timeout", "1", "--poll", "0.2"],
+            env=env_max, capture_output=True, text=True,
+        )
+        self.assertEqual(p_m.returncode, 0, (p_m.stdout, p_m.stderr))
+        b = json.loads(bindings_file.read_text(encoding="utf-8"))
+        self.assertEqual(b["sessions"][sid]["conv_id"], "sidebar.conversation.c_rot_b3")
+        self.assertEqual(b["sessions"][sid]["turns"], 1)
+
+    def test_session_binding_corrupt_file_and_pool_reclaim_clears_stale_binding(self):
+        """损坏的 session_bindings.json 能自动恢复；池候选优先挑未绑定槽位，过期绑定槽位被其他会话复用时自动清理旧绑定防冲突。"""
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        bindings_file = self.state_dir / "session_bindings.json"
+        bindings_file.write_text("{broken json!!!", encoding="utf-8")
+        env_rec = self._base_env(connected=[self.parent_a], extra={"FAKE_CONV_ID": "sidebar.conversation.c_rec001"})
+        p_rec = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--session", "s-recover", "--timeout", "1", "--poll", "0.2"],
+            env=env_rec, capture_output=True, text=True,
+        )
+        self.assertEqual(p_rec.returncode, 0, (p_rec.stdout, p_rec.stderr))
+        b = json.loads(bindings_file.read_text(encoding="utf-8"))
+        self.assertEqual(b["sessions"]["s-recover"]["conv_id"], "sidebar.conversation.c_rec001")
+
+        # 构造池中存在一个已过期绑定槽位 c_bound_old 和一个未绑定槽位 c_unbound
+        mount_canon = os.path.realpath(str(self.parent_a))
+        (self.state_dir / "conv_pool.json").write_text(json.dumps({
+            "conversations": {
+                "sidebar.conversation.c_bound_old": {
+                    "mount_dir": mount_canon,
+                    "status": "idle",
+                    "busy_pid": 0,
+                    "turns": 1,
+                    "last_used_ts": 100.0,
+                    "last_done": True,
+                    "last_outcome": "done",
+                    "reserved_until": 0.0,
+                },
+                "sidebar.conversation.c_unbound": {
+                    "mount_dir": mount_canon,
+                    "status": "idle",
+                    "busy_pid": 0,
+                    "turns": 2,
+                    "last_used_ts": 200.0,
+                    "last_done": True,
+                    "last_outcome": "done",
+                    "reserved_until": 0.0,
+                },
+            }
+        }, ensure_ascii=False), encoding="utf-8")
+        bindings_file.write_text(json.dumps({
+            "sessions": {
+                "session-a": {
+                    "conv_id": "sidebar.conversation.c_bound_old",
+                    "mount_dir": mount_canon,
+                    "turns": 1,
+                    "updated_ts": 100.0,
+                }
+            }
+        }, ensure_ascii=False), encoding="utf-8")
+
+        env_pref = self._base_env(connected=[self.parent_a], extra={"FAKE_SIMULATE_NEW_MENU": "1"})
+        p_b = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--session", "session-b", "--timeout", "1", "--poll", "0.2"],
+            env=env_pref, capture_output=True, text=True,
+        )
+        self.assertEqual(p_b.returncode, 0, (p_b.stdout, p_b.stderr))
+        b2 = json.loads(bindings_file.read_text(encoding="utf-8"))
+        self.assertEqual(b2["sessions"]["session-b"]["conv_id"], "sidebar.conversation.c_unbound", b2)
+        self.assertEqual(b2["sessions"]["session-a"]["conv_id"], "sidebar.conversation.c_bound_old", b2)
+
+        # 当唯一空闲槽位是 session-a 过期绑定槽位，session-c 借走它后应清理 session-a 的旧绑定
+        p_c = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--session", "session-c", "--timeout", "1", "--poll", "0.2"],
+            env=env_pref, capture_output=True, text=True,
+        )
+        self.assertEqual(p_c.returncode, 0, (p_c.stdout, p_c.stderr))
+        b3 = json.loads(bindings_file.read_text(encoding="utf-8"))
+        self.assertEqual(b3["sessions"]["session-c"]["conv_id"], "sidebar.conversation.c_bound_old", b3)
+        self.assertNotIn("session-a", b3["sessions"], b3)
+
+    def test_mcp_server_dispatch_session_id_and_reset_session(self):
+        """mcp_server.py 暴露 session_id / reset_session 参数并正确透传 --session / --new-session，返回同一 conv_id。"""
+        mcp_bin = WORK_DIR / "mcp_server.py"
+        sid = "agy-mcp-session-001"
+        cid1 = "sidebar.conversation.c_mcp001"
+        cid2 = "sidebar.conversation.c_mcp002"
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "GEMINI_APP_RUN_BIN": str(CLI_BIN),
+                "FAKE_CONV_ID": cid1,
+                "FAKE_CONV_STATUS_SEQ": json.dumps(["idle"]),
+                "FAKE_CONTINUE_DONE_ON_CALL": "1",
+                "FAKE_CONTINUE_RESULT_DIR": str(self.child_a),
+            },
+        )
+        reqs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1.0"}}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "dispatch", "arguments": {"dir": str(self.child_a), "brief_text": "round 1", "session_id": sid, "timeout": 1}}},
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "dispatch", "arguments": {"dir": str(self.child_a), "brief_text": "round 2", "session_id": sid, "timeout": 1}}},
+        ]
+        p = subprocess.run(
+            [sys.executable, str(mcp_bin)],
+            input="\n".join(json.dumps(r) for r in reqs) + "\n",
+            env=env, capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        resps = [json.loads(line) for line in p.stdout.strip().splitlines() if line.strip()]
+        tools = {t["name"]: t for t in resps[1]["result"]["tools"]}
+        self.assertIn("session_id", tools["dispatch"]["inputSchema"]["properties"])
+        self.assertIn("reset_session", tools["dispatch"]["inputSchema"]["properties"])
+        r1 = json.loads(resps[2]["result"]["content"][0]["text"])
+        r2 = json.loads(resps[3]["result"]["content"][0]["text"])
+        self.assertEqual(r1["conv_id"], cid1, r1)
+        self.assertEqual(r1["session_id"], sid, r1)
+        self.assertEqual(r2["conv_id"], cid1, r2)
+        self.assertEqual(r2["session_id"], sid, r2)
+
+        # reset_session=True 强制新会话
+        env2 = dict(env)
+        env2["FAKE_CONV_ID"] = cid2
+        reqs2 = [
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "dispatch", "arguments": {"dir": str(self.child_a), "brief_text": "round 3 reset", "session_id": sid, "reset_session": True, "timeout": 1}}},
+        ]
+        p2 = subprocess.run(
+            [sys.executable, str(mcp_bin)],
+            input="\n".join(json.dumps(r) for r in reqs2) + "\n",
+            env=env2, capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(p2.returncode, 0, (p2.stdout, p2.stderr))
+        r3 = json.loads(json.loads(p2.stdout.strip())["result"]["content"][0]["text"])
+        self.assertEqual(r3["conv_id"], cid2, r3)
+        self.assertEqual(r3["session_id"], sid, r3)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

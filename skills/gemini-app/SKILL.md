@@ -21,22 +21,32 @@ description: 把独立的代码编写、重构、调研或排查任务派给本�
 4. **交接约定**（`gemini-app-run` 开场词会自动补充，任务书里也可重申）：把结果写进任务目录的 `result.md`，全部完成后最后一行写 `DONE`。
 
 ## 怎么派活、读结果与追问
-1. **派一件新活并等待结果**（默认超时 15 分钟，退出码 0 时 stdout 最后一行就是 `result.md` 绝对路径）：
-   ```bash
-   gemini-app-run --dir /path/to/project --brief /tmp/gemini-brief.md --timeout 20
-   ```
-   拿到输出的 `result.md` 路径后直接读取内容验收。若使用 `gemini-app` MCP，直接调 `dispatch(dir, brief_text, timeout)`。
 
-2. **在同一对话里继续追问**（补改、接着修测试、要求补充说明）：
-   从 `gemini-app-run status --all` 或状态文件里拿到该任务的 `conv_id`，把追问写进新文件再调：
+### 核心原则：同一宿主对话默认 1:1 绑定同一 Gemini App 会话
+- **MCP 调用（推荐）**：调用 `gemini-app` 的 `dispatch(dir, brief_text, session_id, timeout)` 时，**默认始终把当前宿主对话的 `Conversation ID` 传入 `session_id`**。
+  - 首轮自动绑定一个新的/池内 Gemini App 会话；后续在同一宿主对话里再次派活会自动复用同一个 Gemini App 会话并沿用上下文，避免每轮在侧边栏新开对话。
+  - 若同一会话上一轮仍在跑，会自动排队等待其空闲后再继续，不裂变新会话；若原会话在 Gemini App 中失效、被删或切换了挂载根目录，会自动重绑新会话。
+  - 仅当用户明确要求「新开一个干净对话 / 忽略历史重新开始」时，才传 `reset_session: true`。
+- **CLI 调用**：同样默认带上 `--session <Conversation ID>`：
+  ```bash
+  # 同宿主会话持续复用同一 Gemini App 对话（退出码 0 时 stdout 最后一行打印 result.md 绝对路径）
+  gemini-app-run --dir /path/to/project --brief /tmp/gemini-brief.md --session <Conversation ID> --timeout 20
+
+  # 仅当用户要求新开干净会话时加 --new-session
+  gemini-app-run --dir /path/to/project --brief /tmp/gemini-brief.md --session <Conversation ID> --new-session --timeout 20
+  ```
+  拿到输出的 `result.md` 路径后直接读取内容验收。
+
+### 显式指定 conv_id 追问与查状态
+1. **按指定 `conv_id` 追问**（跨宿主会话接力或显式指定历史会话时）：
+   从 `gemini-app-run status --all` 或 `gemini-app-run sessions` 拿到 `conv_id`，调用 `followup(conv_id, dir, text)` 或：
    ```bash
    gemini-app-run --dir /path/to/project --conv-id <conv_id> --brief /tmp/followup.md
    ```
-   或直接调 MCP 的 `followup(conv_id, dir, text)`。
-
-3. **查运行状态**：
+2. **查运行状态与绑定表**：
    ```bash
    gemini-app-run status --all
+   gemini-app-run sessions
    ```
 
 ## 常见退出码处理
